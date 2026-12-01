@@ -1,19 +1,8 @@
-version: "3.8"
+# MedCare CRM - local PHP runtimes pointing at the cloud MariaDB.
+# DB credentials are read from ./.env (auto-loaded by Docker Compose from this directory).
+# Run from the training/ directory:  docker compose up -d --build
 
 services:
-  mysql57:
-    image: mysql:5.7
-    container_name: medcare_mysql57
-    environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: medcare_crm
-    ports:
-      - "3307:3306"
-    volumes:
-      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
-      - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
-    command: --sql-mode="NO_ENGINE_SUBSTITUTION"
-
   php56-legacy:
     build:
       context: .
@@ -22,14 +11,13 @@ services:
     ports:
       - "8056:80"
     environment:
-      DB_HOST: mysql57
-      DB_USER: root
-      DB_PASS: root
-      DB_NAME: medcare_crm
+      DB_HOST: ${DB_HOST:?DB_HOST not set in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?DB_USER not set in .env}
+      DB_PASS: ${DB_PASS:?DB_PASS not set in .env}
+      DB_NAME: ${DB_NAME:?DB_NAME not set in .env}                      # medcare_legacy_XX
     volumes:
       - .:/var/www/html
-    depends_on:
-      - mysql57
 
   php83-target:
     build:
@@ -39,11 +27,10 @@ services:
     ports:
       - "8083:80"
     environment:
-      DB_HOST: mysql57
-      DB_USER: root
-      DB_PASS: root
-      DB_NAME: medcare_crm
+      DB_HOST: ${DB_HOST:?DB_HOST not set in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?DB_USER not set in .env}
+      DB_PASS: ${DB_PASS:?DB_PASS not set in .env}
+      DB_NAME: ${DB_NAME_MIGRATED:?DB_NAME_MIGRATED not set in .env}    # medcare_php8_XX
     volumes:
       - .:/var/www/html
-    depends_on:
-      - mysql57

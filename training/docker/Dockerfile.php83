@@ -1,9 +1,16 @@
 FROM php:8.3-apache
 
+# Match config.php timezone
+ENV TZ=Asia/Singapore
+
 # Target PHP 8.3 extensions (no ext-mysql, no ext-mcrypt)
 RUN docker-php-ext-install pdo pdo_mysql mysqli
 
-# Serve from /var/www/html/public
+# Serve from /var/www/html/public (keeps .env and config/ out of the web root)
 RUN sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf
+
+# DB settings are NOT baked into the image. They are injected at runtime by
+# docker-compose.yml from training/.env as DB_HOST, DB_PORT, DB_USER, DB_PASS,
+# DB_NAME (mapped from DB_NAME_MIGRATED) and read by config/config.php via getenv().
 
 WORKDIR /var/www/html
