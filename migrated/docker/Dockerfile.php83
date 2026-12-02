@@ -1,0 +1,48 @@
+FROM php:8.3-apache
+
+# Match config.php timezone
+ENV TZ=Asia/Singapore
+
+# Target PHP 8.3 extensions (no ext-mysql, no ext-mcrypt)
+# sockets: required by php-amqplib (RabbitMQ). pcntl: lets bin/queue_worker.php stop cleanly on SIGTERM.
+# Redis needs no extension: predis/predis is pure PHP.
+RUN docker-php-ext-install pdo pdo_mysql mysqli sockets pcntl
+
+# --- Resilience -------------------------------------------------------------------------------
+# Bounded network waits, so a hung dependency cannot hold an Apache worker forever:
+#   default_socket_timeout  stream sockets (PHP default 60 s)
+#   mysqlnd.net_read_timeout  reads from MariaDB after connect (PHP default 86400 s)
+# The connect itself is bounded by DB_CONNECT_TIMEOUT (config/db.php), REDIS_TIMEOUT and
+# RABBITMQ_CONNECT_TIMEOUT, and repeated failures are short-circuited by config/CircuitBreaker.php.
+RUN { \
+        echo 'default_socket_timeout = 10'; \
+        echo 'mysqlnd.net_read_timeout = 60'; \
+    } > /usr/local/etc/php/conf.d/zz-medcare-resilience.ini
+
+# Circuit breaker state (config/CircuitBreaker.php): one shared directory for every Apache worker and CLI
+# process in the container. Outside /var/www/html, so it is never in the repo or the web root. setgid +
+# group www-data keeps files written by "docker exec" (root) writable by Apache.
+ENV CIRCUIT_BREAKER_DIR=/var/lib/medcare/circuit
+RUN mkdir -p "$CIRCUIT_BREAKER_DIR" \
+    && chown www-data:www-data "$CIRCUIT_BREAKER_DIR" \
+    && chmod 2775 "$CIRCUIT_BREAKER_DIR"
+
+# Liveness of Apache + PHP only. index.php renders the login form without touching the database, so a DB
+# outage (handled by the circuit breaker with HTTP 503) does not mark the container unhealthy - restarting
+# the web container would not fix the database. The queue-worker service disables this check.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS -o /dev/null http://127.0.0.1/index.php || exit 1
+# -----------------------------------------------------------------------------------------------
+
+# Serve from /var/www/html/public (keeps .env and config/ out of the web root)
+RUN sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf
+
+# No test step: tests/ stays in the repo for reference only. Nothing in this image (or in
+# migrated/docker-compose.yml / training/docker-compose.yml, which both build from it) installs PHPUnit or
+# runs tests/, and composer.json has no require-dev / test scripts any more.
+
+# DB settings are NOT baked into the image. They are injected at runtime by
+# docker-compose.yml from training/.env as DB_HOST, DB_PORT, DB_USER, DB_PASS,
+# DB_NAME (mapped from DB_NAME_MIGRATED) and read by config/config.php via getenv().
+
+WORKDIR /var/www/html

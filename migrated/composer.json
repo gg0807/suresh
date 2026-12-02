@@ -1,0 +1,44 @@
+{
+    "name": "medcare/crm-legacy",
+    "description": "MedCare Medical CRM - PHP 8.3+ migration target (PDO, strict types)",
+    "type": "project",
+    "require": {
+        "php": "^8.3",
+        "ext-json": "*",
+        "ext-pdo": "*",
+        "ext-pdo_mysql": "*",
+        "firebase/php-jwt": "^6.11",
+        "php-amqplib/php-amqplib": "^3.7",
+        "predis/predis": "^2.3 || ^3.0"
+    },
+    "autoload": {
+        "classmap": [
+            "classes/"
+        ]
+    },
+    "scripts": {
+        "db:check": "@php database/ConnectionFactory.php",
+        "start": [
+            "Composer\\Config::disableProcessTimeout",
+            "@php -S 127.0.0.1:8000 -t public"
+        ],
+        "queue:work": [
+            "Composer\\Config::disableProcessTimeout",
+            "@php bin/queue_worker.php"
+        ],
+        "circuit:status": "@php config/CircuitBreaker.php",
+        "circuit:reset": "@php config/CircuitBreaker.php --reset",
+        "jwt:secret": "@php -r \"echo bin2hex(random_bytes(32)), PHP_EOL;\""
+    },
+    "scripts-descriptions": {
+        "db:check": "Read-only connection check of the migrated database (medcare_php8_XX).",
+        "start": "Serve public/ on http://127.0.0.1:8000.",
+        "queue:work": "Consume RabbitMQ events (billing.payment.recorded, patient.created) into audit_logs.",
+        "circuit:status": "Show the database / redis / rabbitmq circuit breakers (exit 1 if any is not closed).",
+        "circuit:reset": "Force every circuit breaker closed (after an outage is fixed).",
+        "jwt:secret": "Print a random 256-bit JWT_SECRET for .env (config/jwt.php)."
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

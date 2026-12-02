@@ -1,0 +1,142 @@
+# MedCare CRM - local PHP runtimes pointing at the cloud MariaDB, plus Redis cache and RabbitMQ queue.
+# DB credentials are read from ./.env (auto-loaded by Docker Compose from this directory).
+# Run from the migrated/ directory:  docker compose up -d --build
+#
+# Resilience (see config/CircuitBreaker.php and docs/architecture.md "Resilience"):
+#   - restart: unless-stopped on every long-running service (crash -> automatic restart with back-off)
+#   - health checks: web = Apache/PHP liveness (Dockerfile.php83), redis = PING, rabbitmq = diagnostics ping
+#   - the web app starts and serves pages even when Redis / RabbitMQ / MariaDB are down: circuit breakers
+#     fail fast (cache miss, event logged for replay, HTTP 503 + Retry-After for the database)
+#   - bounded logs (json-file, 3 x 10 MB per container) so a failure loop cannot fill the disk
+#   - the queue worker gets 30 s to finish its current message on "docker compose stop"
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Shared by php83-target and queue-worker. The *_local_only defaults are for this local stack only;
+# set REDIS_PASSWORD / RABBITMQ_USER / RABBITMQ_PASSWORD in .env for anything shared.
+x-app-env: &app-env
+  DB_HOST: ${DB_HOST:?DB_HOST not set in .env}
+  DB_PORT: ${DB_PORT:-3306}
+  DB_USER: ${DB_USER:?DB_USER not set in .env}
+  DB_PASS: ${DB_PASS:?DB_PASS not set in .env}
+  DB_NAME: ${DB_NAME_MIGRATED:?DB_NAME_MIGRATED not set in .env}      # medcare_php8_XX
+  DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5}
+  # Login tokens (config/jwt.php)
+  JWT_SECRET: ${JWT_SECRET:?JWT_SECRET not set in .env}
+  JWT_EXP: ${JWT_EXP:-300}
+  # Cache / queue (config/redis.php, config/rabbitmq.php)
+  REDIS_HOST: redis
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-medcare_local_only}
+  REDIS_TIMEOUT: ${REDIS_TIMEOUT:-1.0}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_USER: ${RABBITMQ_USER:-medcare}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-medcare_local_only}
+  RABBITMQ_CONNECT_TIMEOUT: ${RABBITMQ_CONNECT_TIMEOUT:-2.0}
+  # Circuit breakers (config/CircuitBreaker.php). CIRCUIT_BREAKER_DIR is set in Dockerfile.php83.
+  CIRCUIT_BREAKER_ENABLED: ${CIRCUIT_BREAKER_ENABLED:-true}
+  CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD:-5}
+  CIRCUIT_BREAKER_OPEN_SECONDS: ${CIRCUIT_BREAKER_OPEN_SECONDS:-30}
+  CIRCUIT_BREAKER_WINDOW_SECONDS: ${CIRCUIT_BREAKER_WINDOW_SECONDS:-60}
+
+services:
+  php56-legacy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php56
+    container_name: medcare_php56
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "8056:80"
+    environment:
+      DB_HOST: ${DB_HOST:?DB_HOST not set in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?DB_USER not set in .env}
+      DB_PASS: ${DB_PASS:?DB_PASS not set in .env}
+      DB_NAME: ${DB_NAME:?DB_NAME not set in .env}                      # medcare_legacy_XX
+    volumes:
+      - .:/var/www/html
+
+  php83-target:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_php83
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "8083:80"
+    environment: *app-env
+    volumes:
+      - .:/var/www/html
+    # Start order only - NOT a health dependency: the app must come up (and degrade gracefully)
+    # even when Redis or RabbitMQ is unhealthy. HEALTHCHECK comes from Dockerfile.php83.
+    depends_on:
+      - redis
+      - rabbitmq
+
+  # Consumes RabbitMQ events into audit_logs (bin/queue_worker.php).
+  # If RabbitMQ or the DB is unreachable the worker exits 1 and Docker restarts it (with back-off).
+  queue-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_queue_worker
+    command: ["php", "bin/queue_worker.php"]
+    restart: unless-stopped
+    logging: *default-logging
+    stop_grace_period: 30s          # SIGTERM -> finish the current message -> exit 0
+    healthcheck:
+      disable: true                 # no Apache in this container; the image's HTTP check does not apply
+    environment: *app-env
+    volumes:
+      - .:/var/www/html
+    depends_on:
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: medcare_redis
+    restart: unless-stopped
+    logging: *default-logging
+    # Pure cache + dedupe keys: no persistence, bounded memory, evict only keys that have a TTL.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-medcare_local_only}", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-medcare_local_only}   # lets the health check authenticate
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    container_name: medcare_rabbitmq
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-medcare}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-medcare_local_only}
+    ports:
+      - "127.0.0.1:5672:5672"     # AMQP
+      - "127.0.0.1:15672:15672"   # management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq   # durable queues survive a container restart
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  rabbitmq_data:

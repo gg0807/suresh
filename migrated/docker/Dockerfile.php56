@@ -1,0 +1,16 @@
+FROM php:5.6-apache
+
+# Match config.php timezone
+ENV TZ=Asia/Singapore
+
+# Legacy extensions required by MedCare CRM v5.7.2-legacy
+RUN docker-php-ext-install mysql pdo pdo_mysql
+
+# Serve from /var/www/html/public (keeps .env and config/ out of the web root)
+RUN sed -i 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/000-default.conf
+
+# DB settings are NOT baked into the image. They are injected at runtime by
+# docker-compose.yml from training/.env as DB_HOST, DB_PORT, DB_USER, DB_PASS,
+# DB_NAME and read by config/config.php via getenv().
+
+WORKDIR /var/www/html
